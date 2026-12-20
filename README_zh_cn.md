@@ -5,7 +5,7 @@
 本模块基于 [AdGuard Certificate](https://github.com/AdguardTeam/adguardcert) 和 [custom-certificate-authorities](https://github.com/Magisk-Modules-Alt-Repo/custom-certificate-authorities)。
 它与上述模块不兼容，因此在使用本模块前请先移除它们。
 
-为了隐藏可能被某些 Root 检测应用发现的 tmpfs 痕迹，本模块新增支持 Metamodule。请先安装一个。
+为了隐藏可能被某些 Root 检测应用发现的 tmpfs 痕迹，本模块新增支持 Metamodule。请先安装一个——推荐使用 [nomount](https://github.com/maxsteeel/nomount)：它在内核 VFS 层做纯内存路径重定向（零挂载），不留任何文件系统痕迹。
 
 **警告**
 重启后，所有用户证书都会被复制到系统证书存储中。
@@ -74,6 +74,7 @@ WebUI 已经帮你管理 user 0：弹出列表多选浏览两个系统目录，�
 | [meta-overlayfs](https://github.com/tiann/KernelSU/releases) | OverlayFS | 创建 whiteout 文件 (`mknod c 0 0`) |
 | [meta-hybrid_mount](https://github.com/Hybrid-Mount/meta-hybrid_mount) | 可配置（OverlayFS / Magic Mount / VFS） | 登记系统库服务规则：优先 VFS 后端，OverlayFS 兜底；apex 同样以 VFS 规则服务，provider 缺席时回退 bind |
 | [Kagami](https://github.com/Rouyashiki/Kagami) | OverlayFS / Magic Mount（Kasumi 可选启用） | Whiteout 文件（OverlayFS / Magic Mount）；选择 Kasumi 时采用**完整清理副本 + 目录 bind** |
+| [nomount](https://github.com/maxsteeel/nomount) | 内核级 VFS 路径重定向（纯内存，零挂载） | 逐文件规则把每个用户证书重定向到模块常驻副本，对 `/system/etc/security/cacerts` 和 `/apex/com.android.conscrypt/cacerts` 两个目录都生效；显式 `--whiteout` 规则隐藏每个被删证书。原始系统证书保持原样不动——纯追加模式，不做整目录替换。无 bind、无 namespace 传播——所有进程原生看到追加视图。 |
 
 ## Kasumi（Kagami 内核 LKM）行为说明
 
@@ -92,6 +93,15 @@ meta-hybrid_mount 由它自己的后端服务模块目录，因此在该模式�
 登记的规则会在 post-mount 阶段按实际 provider 状态收敛：首次记录跟随配置中的全局后端；`hybridmount` provider 在位时提升为 VFS。若 provider 未能加载，其规则会静默退回原生视图，模块会在当次启动应急 bind 自己的清理副本兜底，并把登记改回 OverlayFS；后续启动会继续重试 provider。 
 
 meta-hybrid_mount 不管理 `/apex`（apex 激活树由 apexd 负责）。provider 在位时，apex 证书库以零挂载方式服务：一批 whiteout 隐藏受损条目，用户证书通过注入代理读取暂存副本，全部是每次开机重放的 UID 0 全局规则（内核按路径 + UID 键替换，重放不会累积规则）。若 provider 缺席或拒绝下发，该次启动回退为模块自挂的无 whiteout bind，删除保证不变。
+
+## nomount 行为说明
+
+当 [nomount](https://github.com/maxsteeel/nomount) 处于活动状态时（其 `nm` 二进制在位且内核 LKM 已加载），模块以**逐文件追加模式**注册内核级 VFS 规则而非任何 bind-mount 或 namespace 传播：
+
+- **逐文件规则**把每个用户证书重定向到模块常驻副本，对 `/system/etc/security/cacerts` 和 `/apex/com.android.conscrypt/cacerts` 两个目录都生效。原始系统证书保持原样不动——模块只通过重定向追加用户证书，不做整目录替换。
+- **whiteout 规则**显式隐藏每个被删证书（受损四个、AdGuard 中间证书、用户自管删除项），对两个目录都生效。
+
+NoMount 对 erofs/ext4 只读分区零改动——它在 VFS 层拦截，绝不修改 apex 或 system 镜像。每个进程（zygote、system_server、com.android.keychain、adbd……）原生看到追加视图，无需任何 nsenter 传播。NoMount 优先于所有其它后端；其活动状态下模块跳过全部 bind-mount 与 meta-hybrid_mount 服务规则。
 
 ## 致谢
 

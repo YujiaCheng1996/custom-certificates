@@ -168,6 +168,81 @@ detect_meta_hybrid() {
     return 0
 }
 
+# NoMount metamodule detection. NoMount is a kernel-level VFS path redirector
+# (RAM-only, no mounts at all). When its LKM is loaded the module registers
+# opaque rules that redirect /system/etc/security/cacerts and
+# /apex/com.android.conscrypt/cacerts to the staged merged stores, making every
+# bind-mount and namespace propagation unnecessary. NoMount takes precedence
+# over every other backend: a kernel redirector serves all processes natively.
+NM_BIN=""
+NM_ACTIVE=0
+
+find_nm_binary() {
+    for candidate in /data/adb/modules/*/bin/nm; do
+        [ -x "$candidate" ] && NM_BIN="$candidate" && return 0
+    done
+    return 1
+}
+
+nm_is_ready() {
+    [ -n "$NM_BIN" ] && "$NM_BIN" version >/dev/null 2>&1
+}
+
+detect_nomount() {
+    find_nm_binary || return 1
+    # nomount's own post-fs-data.sh loads the LKM; this module may run before
+    # it. Wait up to 25s for the kernel module to become ready.
+    i=0
+    while [ $i -lt 25 ]; do
+        if nm_is_ready; then
+            NM_ACTIVE=1
+            return 0
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+register_nomount_rules() {
+    # Per-file append mode: no opaque rules, original directory views stay
+    # intact. User certs are redirected to module-resident copies via per-file
+    # rules; removed certs are hidden via explicit whiteout rules.
+    USER_CERT_STORE=$1
+    for certificate in "$USER_CERT_STORE"/*; do
+        [ -f "$certificate" ] || continue
+        cert_name=$(basename "$certificate")
+        "$NM_BIN" rule add "/system/etc/security/cacerts/$cert_name" "$certificate" || \
+            echo "nomount: failed to register rule for /system/etc/security/cacerts/$cert_name" >&2
+        "$NM_BIN" rule add "/apex/com.android.conscrypt/cacerts/$cert_name" "$certificate" || \
+            echo "nomount: failed to register apex rule for $cert_name" >&2
+    done
+    # Whiteout rules for every removed cert in both directories.
+    for hash in $REMOVAL_HASHES; do
+        for certificate in /system/etc/security/cacerts/${hash}.*; do
+            [ -f "$certificate" ] || continue
+            cert_name=$(basename "$certificate")
+            "$NM_BIN" rule add --whiteout "/system/etc/security/cacerts/$cert_name"
+        done
+        for certificate in /apex/com.android.conscrypt/cacerts/${hash}.*; do
+            [ -f "$certificate" ] || continue
+            cert_name=$(basename "$certificate")
+            "$NM_BIN" rule add --whiteout "/apex/com.android.conscrypt/cacerts/$cert_name"
+        done
+    done
+    for certificate in /system/etc/security/cacerts/${ADGUARD_PERSONAL_INTERMEDIATE_HASH}.*; do
+        [ -f "$certificate" ] || continue
+        cert_name=$(basename "$certificate")
+        "$NM_BIN" rule add --whiteout "/system/etc/security/cacerts/$cert_name"
+    done
+    for certificate in /apex/com.android.conscrypt/cacerts/${ADGUARD_PERSONAL_INTERMEDIATE_HASH}.*; do
+        [ -f "$certificate" ] || continue
+        cert_name=$(basename "$certificate")
+        "$NM_BIN" rule add --whiteout "/apex/com.android.conscrypt/cacerts/$cert_name"
+    done
+    return 0
+}
+
 # Record this module's rule into the hybrid-mount configuration. The staged
 # whiteouts are meaningful to the overlay and VFS backends alike (a whiteout
 # char device is one shape for both), so the recorded mode only decides who
@@ -259,6 +334,7 @@ preserve_removed_certificates() {
 detect_overlayfs
 detect_kagami_kasumi
 detect_meta_hybrid
+detect_nomount
 
 # Build the removal list, then keep readable copies of it beside the markers.
 collect_removed_certificates
@@ -306,44 +382,66 @@ bind_dir_if_needed() {
 
 fix_user_store_permissions "$CUSTOM_DIR"
 fix_user_store_permissions "$ADDED_DIR"
-mkdir -p "$SYSTEM_STORE"
-rm -f "$SYSTEM_STORE/.gitkeep"
-rm -rf "$SYSTEM_STORE"/* 2>/dev/null
-# Keep the stock certificates in the bind source so a directory bind cannot
-# hide the built-in entries.
-copy_store_certificates /system/etc/security/cacerts "$SYSTEM_STORE"
-for user_store in \
-    "$CUSTOM_DIR" "$ADDED_DIR" \
-    /data/misc/user/*/cacerts-custom \
-    /data/misc/user/*/cacerts-added; do
-    copy_user_certificates "$user_store" "$SYSTEM_STORE"
-done
-# Remove compromised eMudhra certificates from system store. Under kasumi the
-# store is bound as-is after post-mount, so it stages no whiteouts. Every
-# mount-served backend interprets them: OverlayFS, Magic Mount, and both
-# meta-hybrid_mount backends (its OverlayFS staging and the VFS provider, whose
-# whiteouts are the same char-device shape). A directory bind view would only
-# list them as device files.
-if [ "$kagami_kasumi" -eq 1 ]; then
-    clean_removed_certificates "$SYSTEM_STORE" 0
-else
-    clean_removed_certificates "$SYSTEM_STORE" "$use_overlayfs"
-fi
-rm -f "$SYSTEM_STORE"/${ADGUARD_PERSONAL_INTERMEDIATE_HASH}.*
-chown -R 0:0 "$SYSTEM_STORE"
-chmod 755 "$SYSTEM_STORE"
-chmod 644 "$SYSTEM_STORE"/* 2>/dev/null
-chcon -R u:object_r:system_security_cacerts_file:s0 "$SYSTEM_STORE"
-set_context /system/etc/security/cacerts "$SYSTEM_STORE"
 
-# With meta-hybrid_mount active, register the serving rule once the system
-# store is fully staged.
-hybrid_record_rule
+if [ "$NM_ACTIVE" -eq 1 ]; then
+    # NoMount per-file append mode: no opaque rules, no full store staging.
+    # Stage user cert copies into a module directory, register per-file rules
+    # for both /system and /apex, and whiteout rules for removed certs.
+    USER_CERT_STORE="$MODDIR/cacerts-user"
+    mkdir -p "$USER_CERT_STORE"
+    rm -rf "$USER_CERT_STORE"/* 2>/dev/null
+    for user_store in \
+        "$CUSTOM_DIR" "$ADDED_DIR" \
+        /data/misc/user/*/cacerts-custom \
+        /data/misc/user/*/cacerts-added; do
+        copy_user_certificates "$user_store" "$USER_CERT_STORE"
+    done
+    chown -R 0:0 "$USER_CERT_STORE"
+    chmod 644 "$USER_CERT_STORE"/* 2>/dev/null
+    chcon -R u:object_r:system_security_cacerts_file:s0 "$USER_CERT_STORE"
+    register_nomount_rules "$USER_CERT_STORE"
+else
+    # Existing flow for other backends (OverlayFS, bind, meta-hybrid_mount).
+    mkdir -p "$SYSTEM_STORE"
+    rm -f "$SYSTEM_STORE/.gitkeep"
+    rm -rf "$SYSTEM_STORE"/* 2>/dev/null
+    # Keep the stock certificates in the bind source so a directory bind cannot
+    # hide the built-in entries.
+    copy_store_certificates /system/etc/security/cacerts "$SYSTEM_STORE"
+    for user_store in \
+        "$CUSTOM_DIR" "$ADDED_DIR" \
+        /data/misc/user/*/cacerts-custom \
+        /data/misc/user/*/cacerts-added; do
+        copy_user_certificates "$user_store" "$SYSTEM_STORE"
+    done
+    # Remove compromised eMudhra certificates from system store. Under kasumi
+    # the store is bound as-is after post-mount, so it stages no whiteouts.
+    # Every mount-served backend interprets them: OverlayFS, Magic Mount, and
+    # both meta-hybrid_mount backends (its OverlayFS staging and the VFS
+    # provider, whose whiteouts are the same char-device shape). A directory
+    # bind view would only list them as device files.
+    if [ "$kagami_kasumi" -eq 1 ]; then
+        clean_removed_certificates "$SYSTEM_STORE" 0
+    else
+        clean_removed_certificates "$SYSTEM_STORE" "$use_overlayfs"
+    fi
+    rm -f "$SYSTEM_STORE"/${ADGUARD_PERSONAL_INTERMEDIATE_HASH}.*
+    chown -R 0:0 "$SYSTEM_STORE"
+    chmod 755 "$SYSTEM_STORE"
+    chmod 644 "$SYSTEM_STORE"/* 2>/dev/null
+    chcon -R u:object_r:system_security_cacerts_file:s0 "$SYSTEM_STORE"
+    set_context /system/etc/security/cacerts "$SYSTEM_STORE"
+
+    # With meta-hybrid_mount active, register the serving rule once the system
+    # store is fully staged.
+    hybrid_record_rule
+fi
 
 # APEX handling - no metamodule manages /apex (apexd owns the activation
-# tree), so the module binds its own prepared store. The system store is bound
-# in post-mount for the backends that need a module-provided view.
-if [ -d /apex/com.android.conscrypt/cacerts ]; then
+# tree). Under NoMount per-file mode, the /apex directory is handled by the
+# same per-file + whiteout rules registered for /system; no staging or bind
+# needed. For other backends, stage the apex store and bind it.
+if [ -d /apex/com.android.conscrypt/cacerts ] && [ "$NM_ACTIVE" -eq 0 ]; then
     if [ "$use_overlayfs" -eq 0 ]; then
         # Bind mount mode (Magisk / plain KernelSU): prepare a cleaned copy in
         # tmp and bind it over the conscrypt apex certificate directory.

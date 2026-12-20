@@ -5,7 +5,7 @@
 This module is based on [AdGuard Certificate](https://github.com/AdguardTeam/adguardcert) and [custom-certificate-authorities](https://github.com/Magisk-Modules-Alt-Repo/custom-certificate-authorities).
 It is not compatible with those modules, so remove them before using this one.
 
-To hide tmpfs traces that may be detected by some root detection apps, this module supports Metamodule. Install one first.
+To hide tmpfs traces that may be detected by some root detection apps, this module supports Metamodule. Install one first — [nomount](https://github.com/maxsteeel/nomount) is recommended: it redirects paths at the kernel VFS level (RAM-only, no mounts at all), leaving zero filesystem traces.
 
 **Warning**
 After reboot, all user certificates will be copied into the system certificate store.
@@ -74,6 +74,7 @@ This module automatically detects the currently used KernelSU Metamodule and app
 | [meta-overlayfs](https://github.com/tiann/KernelSU/releases) | OverlayFS | Creates whiteout files (`mknod c 0 0`) |
 | [meta-hybrid_mount](https://github.com/Hybrid-Mount/meta-hybrid_mount) | Configurable (OverlayFS / Magic Mount / VFS) | Records a serving rule for the system store: VFS preferred, OverlayFS fallback; apex is served as VFS rules too, with a bind fallback when the provider is missing |
 | [Kagami](https://github.com/Rouyashiki/Kagami) | OverlayFS / Magic Mount (Kasumi opt-in) | Whiteout files (OverlayFS / Magic Mount); when Kasumi is selected, a **full cleaned copy + directory bind** is used |
+| [nomount](https://github.com/maxsteeel/nomount) | Kernel-level VFS path redirection (RAM-only, no mounts) | Registers per-file rules redirecting each user certificate to its module-resident copy for both `/system/etc/security/cacerts` and `/apex/com.android.conscrypt/cacerts`; explicit `--whiteout` rules hide every removed certificate. Original system certs stay untouched — pure append mode, no full directory replacement. No binds, no namespace propagation — all processes see the appended view natively. |
 
 ## Kasumi (Kagami Kernel LKM) Behavior
 
@@ -92,6 +93,15 @@ meta-hybrid_mount serves the module directory with its own backends, so in this 
 The recorded rule is reconciled in post-mount against the live provider state: the first record follows the global backend in the config; once the `hybridmount` provider is confirmed up, it is promoted to VFS. If the provider fails to load, its rules would silently fall back to the stock view, so the module emergency-binds its own cleaned copy for that boot and reconciles the record back to OverlayFS; later boots keep retrying the provider.
 
 meta-hybrid_mount does not manage `/apex` (the apex activation tree is owned by apexd). When the provider is up, the apex store is served with zero mounts: one whiteout batch hides the compromised entries, and user certificates are read through injected proxies into the staged copies — all as global (UID 0) rules replayed every boot (the kernel replaces rules keyed by path + UID, so replays never accumulate). If the provider is missing or refuses the rules, that boot falls back to the module's own whiteout-free bind, keeping the deletion guarantee unchanged.
+
+## nomount Behavior
+
+When [nomount](https://github.com/maxsteeel/nomount) is active (its `nm` binary is present and the kernel LKM is loaded), the module registers kernel-level VFS rules in **per-file append mode** instead of any bind-mount or namespace propagation:
+
+- **Per-file rules** redirect each user certificate to its module-resident copy for both `/system/etc/security/cacerts` and `/apex/com.android.conscrypt/cacerts`. Original system certificates stay untouched — the module only adds user certs via redirection, no full directory replacement.
+- **Whiteout rules** hide every removed certificate (the compromised four, the AdGuard intermediate, and any user-managed removals) from both directories via explicit kernel whiteouts.
+
+NoMount works on erofs/ext4 read-only partitions untouched — it intercepts at the VFS layer, never modifying the apex or system images. Every process (zygote, system_server, com.android.keychain, adbd, ...) sees the appended view natively without any nsenter propagation. NoMount takes precedence over every other backend; when it is active the module skips all bind-mounts and the meta-hybrid_mount serving rule.
 
 ## Acknowledgements
 

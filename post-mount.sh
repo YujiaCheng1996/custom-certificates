@@ -215,6 +215,16 @@ hybrid_reconcile_rule() {
 # Run detection
 detect_overlayfs
 
+# NoMount takes precedence: kernel VFS rules registered in post-fs-data serve
+# every process natively, so no binds or namespace propagation are needed.
+NM_BIN=""
+for candidate in /data/adb/modules/*/bin/nm; do
+    [ -x "$candidate" ] && NM_BIN="$candidate" && break
+done
+if [ -n "$NM_BIN" ] && "$NM_BIN" version >/dev/null 2>&1; then
+    exit 0
+fi
+
 if [ "$use_overlayfs" -eq 0 ];  then
     exit 0
 fi
